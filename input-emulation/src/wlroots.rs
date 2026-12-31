@@ -2,8 +2,7 @@ use crate::error::EmulationError;
 
 use super::{Emulation, error::WlrootsEmulationCreationError};
 use async_trait::async_trait;
-use bitflags::bitflags;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -16,6 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use wayland_client::WEnum;
 use wayland_client::backend::WaylandError;
+use xkbcommon::xkb;
 
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_keyboard::{self, KeymapFormat, WlKeyboard};
@@ -37,10 +37,126 @@ use wayland_client::{
     protocol::{wl_registry, wl_seat},
 };
 
-use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent};
 
 use super::EmulationHandle;
 use super::error::WaylandBindError;
+
+const XKB_KEYCODE_OFFSET: u32 = 8;
+
+/// The arguments of `zwp_virtual_keyboard_v1.modifiers`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Modifiers {
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
+}
+
+impl Modifiers {
+    fn apply(&self, keyboard: &Vk) {
+        keyboard.modifiers(self.depressed, self.latched, self.locked, self.group);
+    }
+}
+
+/// Derives the modifiers from key events with the keymap of the virtual keyboard.
+struct ModifierState {
+    xkb_state: xkb::State,
+    pressed_keys: BTreeSet<u32>,
+}
+
+// SAFETY: xkbcommon objects have no thread affinity, but their reference counts are
+// not atomic. A `ModifierState` owns its context, keymap and state exclusively: they are
+// created in `new` and never handed out, so all references move between threads together.
+unsafe impl Send for ModifierState {}
+
+impl ModifierState {
+    fn new(keymap: &Keymap) -> Option<Self> {
+        if keymap.format != u32::from(KeymapFormat::XkbV1) {
+            log::warn!("unsupported keymap format: {}", keymap.format);
+            return None;
+        }
+        // the keymap is a null terminated string
+        let text = keymap.content.split(|&byte| byte == 0).next()?;
+        let state = Self::from_text(String::from_utf8_lossy(text).into_owned());
+        if state.is_none() {
+            log::warn!("failed to compile the seat keymap: modifiers will not be tracked");
+        }
+        state
+    }
+
+    fn from_text(keymap: String) -> Option<Self> {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            keymap,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )?;
+        Some(Self {
+            xkb_state: xkb::State::new(&keymap),
+            pressed_keys: BTreeSet::new(),
+        })
+    }
+
+    /// Returns the new modifiers if the key changed them.
+    fn update_key(&mut self, key: u32, pressed: bool) -> Option<Modifiers> {
+        // xkbcommon counts presses, so a repeated one would need a second release
+        let changed = match pressed {
+            true => self.pressed_keys.insert(key),
+            false => self.pressed_keys.remove(&key),
+        };
+        if !changed {
+            return None;
+        }
+        let direction = match pressed {
+            true => xkb::KeyDirection::Down,
+            false => xkb::KeyDirection::Up,
+        };
+        let keycode = xkb::Keycode::new(key + XKB_KEYCODE_OFFSET);
+        let changed = self.xkb_state.update_key(keycode, direction);
+        if changed == 0 {
+            return None;
+        }
+        log::trace!("key {key} changed xkb state components {changed:#x}");
+        Some(self.modifiers())
+    }
+
+    fn update_modifiers(&mut self, mods: Modifiers) {
+        self.xkb_state
+            .update_mask(mods.depressed, mods.latched, mods.locked, 0, 0, mods.group);
+    }
+
+    /// Takes over the held keys and locks of the state for the previous keymap.
+    fn restore(&mut self, previous: &Self) {
+        // Held keys are pressed again instead of copying the depressed modifiers,
+        // which would not be cleared when the keys are released.
+        for &key in &previous.pressed_keys {
+            self.update_key(key, true);
+        }
+        self.xkb_state.update_mask(
+            self.xkb_state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            previous.xkb_state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            previous.xkb_state.serialize_mods(xkb::STATE_MODS_LOCKED),
+            self.xkb_state.serialize_layout(xkb::STATE_LAYOUT_DEPRESSED),
+            previous
+                .xkb_state
+                .serialize_layout(xkb::STATE_LAYOUT_LATCHED),
+            previous
+                .xkb_state
+                .serialize_layout(xkb::STATE_LAYOUT_LOCKED),
+        );
+    }
+
+    fn modifiers(&self) -> Modifiers {
+        Modifiers {
+            depressed: self.xkb_state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+            latched: self.xkb_state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            locked: self.xkb_state.serialize_mods(xkb::STATE_MODS_LOCKED),
+            group: self.xkb_state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+        }
+    }
+}
 
 /// The keymap of the seat, passed on to the virtual keyboards.
 struct Keymap {
@@ -211,12 +327,13 @@ impl State {
         let keyboard: Vk = self.vkm.create_virtual_keyboard(&self.seat, &self.qh, ());
 
         // required by the protocol before any key event, this is the seat's own keymap
-        self.keymap.as_ref().expect("no keymap").apply(&keyboard);
+        let keymap = self.keymap.as_ref().expect("no keymap");
+        keymap.apply(&keyboard);
 
         let vinput = VirtualInput {
             pointer,
             keyboard,
-            modifiers: Arc::new(Mutex::new(XMods::empty())),
+            modifiers: ModifierState::new(keymap),
         };
 
         self.input_for_client.insert(client, vinput);
@@ -237,7 +354,7 @@ impl State {
             }
             log::debug!("keymap changed");
         }
-        for input in self.input_for_client.values() {
+        for input in self.input_for_client.values_mut() {
             input.set_keymap(&keymap);
         }
         self.keymap = Some(keymap);
@@ -251,8 +368,8 @@ impl Emulation for WlrootsEmulation {
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
-        let state = lock(&self.state);
-        if let Some(virtual_input) = state.input_for_client.get(&handle) {
+        let mut state = lock(&self.state);
+        if let Some(virtual_input) = state.input_for_client.get_mut(&handle) {
             if self.last_flush_failed {
                 match self.conn.flush() {
                     Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -308,22 +425,26 @@ impl Emulation for WlrootsEmulation {
 struct VirtualInput {
     pointer: Vp,
     keyboard: Vk,
-    modifiers: Arc<Mutex<XMods>>,
+    /// none if the keymap could not be compiled
+    modifiers: Option<ModifierState>,
 }
 
 impl VirtualInput {
-    fn set_keymap(&self, keymap: &Keymap) {
+    fn set_keymap(&mut self, keymap: &Keymap) {
         keymap.apply(&self.keyboard);
-        // a new keymap may reset the modifiers
-        if let Ok(mods) = self.modifiers.lock() {
-            if !mods.is_empty() {
-                self.keyboard
-                    .modifiers(mods.mask_pressed().bits(), 0, mods.mask_locks().bits(), 0);
+        let previous = self.modifiers.take();
+        self.modifiers = ModifierState::new(keymap);
+        if let (Some(modifiers), Some(previous)) = (&mut self.modifiers, &previous) {
+            modifiers.restore(previous);
+            // a new keymap may reset the modifiers
+            let mods = modifiers.modifiers();
+            if mods != Modifiers::default() {
+                mods.apply(&self.keyboard);
             }
         }
     }
 
-    fn consume_event(&self, event: Event) -> Result<(), ()> {
+    fn consume_event(&mut self, event: Event) -> Result<(), ()> {
         // the peer's timestamps use its own clock and unit (libei sends microseconds,
         // windows and macos send 0); clients compare them to detect double clicks
         let now: u32 = SystemTime::now()
@@ -358,30 +479,30 @@ impl VirtualInput {
             Event::Keyboard(e) => match e {
                 KeyboardEvent::Key { key, state, .. } => {
                     self.keyboard.key(now, key, state as u32);
-                    if let Ok(mut mods) = self.modifiers.lock() {
-                        if mods.update_by_key_event(key, state) {
-                            log::trace!("Key triggers modifier change: {mods:?}");
-                            self.keyboard.modifiers(
-                                mods.mask_pressed().bits(),
-                                0,
-                                mods.mask_locks().bits(),
-                                0,
-                            );
+                    // compositors apply this mask as is, they do not derive it from key events
+                    if let Some(modifiers) = &mut self.modifiers {
+                        if let Some(mods) = modifiers.update_key(key, state == 1) {
+                            mods.apply(&self.keyboard);
                         }
                     }
                 }
                 KeyboardEvent::Modifiers {
-                    depressed: mods_depressed,
-                    latched: mods_latched,
-                    locked: mods_locked,
+                    depressed,
+                    latched,
+                    locked,
                     group,
                 } => {
+                    let mods = Modifiers {
+                        depressed,
+                        latched,
+                        locked,
+                        group,
+                    };
                     // Synchronize internal modifier state, assuming server is authoritative
-                    if let Ok(mut mods) = self.modifiers.lock() {
-                        mods.update_by_mods_event(e);
+                    if let Some(modifiers) = &mut self.modifiers {
+                        modifiers.update_modifiers(mods);
                     }
-                    self.keyboard
-                        .modifiers(mods_depressed, mods_latched, mods_locked, group);
+                    mods.apply(&self.keyboard);
                 }
             },
         }
@@ -468,73 +589,99 @@ impl Dispatch<WlSeat, ()> for State {
     }
 }
 
-// From X11/X.h
-bitflags! {
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    struct XMods: u32 {
-        const ShiftMask = (1<<0);
-        const LockMask = (1<<1);
-        const ControlMask = (1<<2);
-        const Mod1Mask = (1<<3);
-        const Mod2Mask = (1<<4);
-        const Mod3Mask = (1<<5);
-        const Mod4Mask = (1<<6);
-        const Mod5Mask = (1<<7);
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_event::scancode::Linux::{
+        KeyA, KeyCapsLock, KeyLeftShift, KeyRightAlt, KeyRightMeta,
+    };
 
-impl XMods {
-    fn update_by_mods_event(&mut self, evt: KeyboardEvent) {
-        if let KeyboardEvent::Modifiers {
-            depressed, locked, ..
-        } = evt
-        {
-            *self = XMods::from_bits_truncate(depressed) | XMods::from_bits_truncate(locked);
+    const SHIFT: u32 = 1 << 0;
+    const LOCK: u32 = 1 << 1;
+    const MOD1: u32 = 1 << 3;
+    const MOD4: u32 = 1 << 6;
+    const MOD5: u32 = 1 << 7;
+
+    fn state(layout: &str, variant: &str, options: &str) -> ModifierState {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "",
+            layout,
+            variant,
+            Some(options.to_owned()),
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("keymap");
+        ModifierState::from_text(keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)).expect("state")
+    }
+
+    fn depressed(state: &mut ModifierState, key: u32, pressed: bool) -> Option<u32> {
+        state.update_key(key, pressed).map(|mods| mods.depressed)
+    }
+
+    #[test]
+    fn right_alt_depends_on_the_layout() {
+        let key = KeyRightAlt as u32;
+        assert_eq!(depressed(&mut state("us", "", ""), key, true), Some(MOD1));
+        for (layout, variant) in [("de", ""), ("us", "colemak_dh")] {
+            let mut state = state(layout, variant, "");
+            assert_eq!(depressed(&mut state, key, true), Some(MOD5));
+            assert_eq!(depressed(&mut state, key, false), Some(0));
         }
     }
 
-    fn update_by_key_event(&mut self, key: u32, state: u8) -> bool {
-        if let Ok(key) = scancode::Linux::try_from(key) {
-            log::trace!("Attempting to process modifier from: {key:#?}");
-            let pressed_mask = match key {
-                scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
-                scancode::Linux::KeyLeftCtrl | scancode::Linux::KeyRightCtrl => XMods::ControlMask,
-                scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightAlt => XMods::Mod1Mask,
-                scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightMeta => XMods::Mod4Mask,
-                _ => XMods::empty(),
-            };
+    #[test]
+    fn options_are_respected() {
+        let key = KeyRightMeta as u32;
+        assert_eq!(depressed(&mut state("us", "", ""), key, true), Some(MOD4));
+        let mut state = state("us", "", "lv3:rwin_switch");
+        assert_eq!(depressed(&mut state, key, true), Some(MOD5));
+    }
 
-            let locked_mask = match key {
-                scancode::Linux::KeyCapsLock => XMods::LockMask,
-                scancode::Linux::KeyNumLock => XMods::Mod2Mask,
-                scancode::Linux::KeyScrollLock => XMods::Mod3Mask,
-                _ => XMods::empty(),
-            };
-
-            // unchanged
-            if pressed_mask.is_empty() && locked_mask.is_empty() {
-                log::trace!("{key:#?} is not a modifier key");
-                return false;
-            }
-            match state {
-                1 => self.insert(pressed_mask),
-                _ => {
-                    self.remove(pressed_mask);
-                    self.toggle(locked_mask);
-                }
-            }
-            true
-        } else {
-            false
+    #[test]
+    fn caps_lock_toggles() {
+        let mut state = state("us", "", "");
+        for locked in [LOCK, 0] {
+            state.update_key(KeyCapsLock as u32, true);
+            state.update_key(KeyCapsLock as u32, false);
+            let mods = state.modifiers();
+            assert_eq!((mods.depressed, mods.locked), (0, locked));
         }
     }
 
-    fn mask_locks(&self) -> XMods {
-        *self & (XMods::LockMask | XMods::Mod2Mask | XMods::Mod3Mask)
+    #[test]
+    fn repeated_press_needs_one_release() {
+        let mut state = state("us", "", "");
+        let key = KeyLeftShift as u32;
+        assert_eq!(depressed(&mut state, key, true), Some(SHIFT));
+        assert_eq!(depressed(&mut state, key, true), None);
+        assert_eq!(depressed(&mut state, key, false), Some(0));
     }
 
-    fn mask_pressed(&self) -> XMods {
-        *self & (XMods::ShiftMask | XMods::ControlMask | XMods::Mod1Mask | XMods::Mod4Mask)
+    #[test]
+    fn other_keys_do_not_change_modifiers() {
+        assert_eq!(state("us", "", "").update_key(KeyA as u32, true), None);
+    }
+
+    #[test]
+    fn keymap_change_keeps_held_keys_and_locks() {
+        let mut previous = state("us", "", "");
+        previous.update_key(KeyCapsLock as u32, true);
+        previous.update_key(KeyCapsLock as u32, false);
+        assert_eq!(
+            depressed(&mut previous, KeyRightAlt as u32, true),
+            Some(MOD1)
+        );
+
+        let mut state = state("de", "", "");
+        state.restore(&previous);
+        let mods = state.modifiers();
+        assert_eq!((mods.depressed, mods.locked), (MOD5, LOCK));
+
+        state.update_key(KeyRightAlt as u32, false);
+        let mods = state.modifiers();
+        assert_eq!((mods.depressed, mods.locked), (0, LOCK));
     }
 }

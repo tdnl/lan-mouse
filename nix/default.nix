@@ -7,6 +7,7 @@
   gtk4,
   libadwaita,
   libXtst,
+  libxkbcommon,
   wrapGAppsHook4,
   librsvg,
   libgit2,
@@ -36,6 +37,7 @@ rustPlatform.buildRustPackage {
   ++ lib.optionals stdenv.hostPlatform.isLinux [
     libX11
     libXtst
+    libxkbcommon
   ];
 
   src = builtins.path {
