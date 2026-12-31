@@ -212,6 +212,26 @@ git config core.hooksPath .githooks
 
 The `pre-commit` script runs `cargo fmt --all` (and fails if files were modified), `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and `cargo test --workspace --all-features`.
 
+### Building with Docker
+
+The Linux and Windows binaries can be built without installing any dependencies other than Docker
+(on Windows: Docker Desktop with Linux containers). The commands are the same in every shell:
+
+```sh
+# dist/lan-mouse
+docker build --target linux --output dist .
+
+# dist/lan-mouse-windows/lan-mouse.exe with all its dependencies, and the same as a .zip
+docker build --target windows --output dist .
+
+# formatting, lints and tests
+docker build --target check .
+```
+
+The Linux binary is built on Arch Linux and needs similarly recent versions of GTK and libadwaita.
+On Windows, `lan-mousew.exe` is Lan Mouse without a console window. Keep the `.exe` files in their folder,
+they need the files next to them. The installer can not be built this way.
+
 ### Dependencies & Compiling from Source
 <details>
     <summary>MacOS</summary>

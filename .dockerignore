@@ -1,0 +1,3 @@
+# .git is needed for the commit hash in the version
+/target
+/dist

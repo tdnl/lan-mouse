@@ -1,0 +1,2 @@
+# scripts in a Dockerfile break with CRLF line endings
+Dockerfile text eol=lf
